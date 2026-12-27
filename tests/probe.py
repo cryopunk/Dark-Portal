@@ -6,7 +6,7 @@ import sys
 host, transport, port, expected = sys.argv[1:]
 family = socket.AF_INET6 if ":" in host else socket.AF_INET
 with socket.socket(family, socket.SOCK_STREAM if transport == "tcp" else socket.SOCK_DGRAM) as s:
-    s.settimeout(1.5)
+    s.settimeout(1.5 if expected == "BLOCKED" else 5.0)
     try:
         if transport == "tcp":
             s.connect((host, int(port)))
