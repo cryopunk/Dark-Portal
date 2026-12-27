@@ -1,0 +1,28 @@
+[Unit]
+Description=Dark Portal independent i2pd client
+Requires=darkportal-firewall.service
+After=network-online.target darkportal-firewall.service darkportal-ap.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=i2pd
+Group=i2pd
+StateDirectory=darkportal-i2pd
+StateDirectoryMode=0700
+RuntimeDirectory=darkportal-i2pd
+RuntimeDirectoryMode=0700
+ExecStartPre=+/usr/local/sbin/darkportal firewall-assert
+ExecStart=/usr/bin/i2pd --conf=/etc/darkportal/i2pd.conf --tunconf=/etc/darkportal/tunnels.conf --tunnelsdir=/etc/darkportal/tunnels.d --datadir=/var/lib/darkportal-i2pd --certsdir=/usr/share/i2pd/certificates --pidfile=/run/darkportal-i2pd/i2pd.pid
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=40
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

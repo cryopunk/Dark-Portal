@@ -1,0 +1,26 @@
+name: Validate Dark Portal
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install distro test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck nftables iproute2 tor tor-geoipdb dnsmasq-base network-manager
+      - name: Shell syntax and lint
+        run: |
+          for script in darkportal tests/netns.sh tests/config.sh; do bash -n "$script"; done
+          shellcheck darkportal tests/netns.sh tests/config.sh
+      - name: Unit tests and daemon config validators
+        run: |
+          python3 -m unittest discover -s tests -p 'test_*.py' -v
+          tests/config.sh
+      - name: Isolated packet path regression
+        run: sudo tests/netns.sh

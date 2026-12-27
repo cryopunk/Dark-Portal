@@ -1,0 +1,16 @@
+[Unit]
+Description=Dark Portal Wi-Fi access point
+Requires=darkportal-firewall.service NetworkManager.service
+After=darkportal-firewall.service NetworkManager.service
+Before=darkportal-dhcp.service darkportal-tor.service darkportal-i2p.service
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/local/sbin/darkportal firewall-assert
+ExecStart=/usr/bin/nmcli connection up id DarkPortal-LAN
+ExecStop=/usr/bin/nmcli connection down id DarkPortal-LAN
+RemainAfterExit=yes
+TimeoutStartSec=90s
+
+[Install]
+WantedBy=multi-user.target

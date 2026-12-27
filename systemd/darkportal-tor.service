@@ -1,0 +1,25 @@
+[Unit]
+Description=Dark Portal independent Tor client
+Requires=darkportal-firewall.service
+After=network-online.target darkportal-firewall.service darkportal-ap.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=debian-tor
+Group=debian-tor
+StateDirectory=darkportal-tor
+StateDirectoryMode=0700
+ExecStartPre=+/usr/local/sbin/darkportal firewall-assert
+ExecStart=/usr/bin/tor -f /etc/darkportal/torrc
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,325 @@
+#!/usr/bin/env bash
+# Dark Portal — dedicated Raspberry Pi privacy gateway.
+set -Eeuo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 022
+ROOT=/etc/darkportal
+SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+LIB=/usr/local/lib/darkportal
+SYSCTL=/etc/sysctl.d/99-darkportal.conf
+UNIT=/etc/systemd/system
+PROFILE=/etc/NetworkManager/system-connections/DarkPortal-LAN.nmconnection
+AP_ID=DarkPortal-LAN
+RENDER="$LIB/render.py"
+if [[ -f "$SELF_DIR/lib/render.py" ]]; then RENDER="$SELF_DIR/lib/render.py"; fi
+AP=
+ALLOW=
+BLOCK=
+DEDICATED=no
+
+die() { printf 'darkportal: %s\n' "$*" >&2; exit 1; }
+usage() {
+  cat <<'EOF'
+Dark Portal — dedicated Pi with an internet uplink and separate client LAN.
+
+  ./darkportal render tor|i2p|hybrid LAN GATEWAY/CIDR OUTDIR [options]
+  sudo ./darkportal install tor|i2p|hybrid LAN GATEWAY/CIDR --dedicated [options]
+  sudo darkportal switch tor|i2p|hybrid [country options]
+  sudo darkportal status
+  sudo darkportal check                 # smoke-check configuration and services
+  sudo darkportal stop                  # keep client traffic blocked
+  sudo darkportal start
+  sudo darkportal remove --release     # deliberately remove protection
+
+Options:
+  --ap SSID                          secure Wi-Fi AP + DHCP, password prompted
+  --allow-exit-countries US,CA       restrict normal Tor Internet exits
+  --block-exit-countries RU,CN        exclude normal Tor Internet exits
+  Country lists default to unrestricted; set a list to "none" to clear it.
+
+Read README.md before installing. Installation disables kernel packet forwarding
+for the whole device, deliberately isolates the client LAN and changes its firewall.
+Never use on a shared production router or over the client LAN's SSH connection.
+EOF
+}
+root_required() { [[ $EUID == 0 ]] || die "root privileges required"; }
+need() { command -v "$1" >/dev/null || die "missing command: $1 (see README dependencies)"; }
+mode_needed() { [[ "$1" == tor || "$1" == i2p || "$1" == hybrid ]] || die "mode must be tor, i2p or hybrid"; }
+read_config() { python3 "$RENDER" get "$ROOT/config.json" "$1"; }
+installed() { [[ -f "$ROOT/config.json" ]] || die "Dark Portal is not installed"; }
+parse_options() {
+  while (($#)); do
+    case "$1" in
+      --dedicated) DEDICATED=yes; shift ;;
+      --ap) [[ $# -ge 2 && -n $2 ]] || die "--ap needs an SSID"; AP=$2; shift 2 ;;
+      --allow-exit-countries) [[ $# -ge 2 ]] || die "$1 needs a value"; ALLOW=$2; shift 2 ;;
+      --block-exit-countries) [[ $# -ge 2 ]] || die "$1 needs a value"; BLOCK=$2; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+}
+render_config() {
+  python3 "$RENDER" render "$1" "$2" "$3" "$4" --ap "$AP" \
+    --allow-exit-countries "$ALLOW" --block-exit-countries "$BLOCK"
+}
+stop_clients() { systemctl disable --now darkportal-tor.service darkportal-i2p.service; }
+forward_off() {
+  sysctl -w net.ipv4.ip_forward=0 net.ipv6.conf.all.forwarding=0 net.ipv6.conf.default.forwarding=0 >/dev/null
+}
+apply_firewall() {
+  installed
+  forward_off
+  nft -c -f "$ROOT/firewall.nft"
+  nft -f "$ROOT/firewall.nft"
+}
+assert_firewall() {
+  [[ $(sysctl -n net.ipv4.ip_forward) == 0 &&
+     $(sysctl -n net.ipv6.conf.all.forwarding) == 0 &&
+     $(sysctl -n net.ipv6.conf.default.forwarding) == 0 ]] ||
+    die "host forwarding is enabled; stop and check other firewall managers"
+  nft list chain inet darkportal_guard input >/dev/null
+  nft list chain inet darkportal_guard forward >/dev/null
+  nft list chain ip darkportal_nat prerouting >/dev/null
+}
+preflight() {
+  local mode=$1
+  for c in python3 ip nft sysctl systemctl install flock; do need "$c"; done
+  [[ -d /run/systemd/system ]] || die "systemd service manager is required"
+  if [[ "$mode" != i2p ]]; then
+    need tor
+    id debian-tor >/dev/null 2>&1 || die "install Debian/Raspberry Pi OS tor package"
+  fi
+  if [[ "$mode" != tor ]]; then
+    need i2pd
+    id i2pd >/dev/null 2>&1 || die "install Debian/Raspberry Pi OS i2pd package"
+    [[ -d /usr/share/i2pd/certificates ]] || die "i2pd reseed certificate package data is missing"
+  fi
+  if [[ -n "$AP" ]]; then
+    need nmcli; need dnsmasq
+    systemctl is-active --quiet NetworkManager.service || die "NetworkManager must manage the AP interface"
+  fi
+  local service
+  for service in docker.service firewalld.service ufw.service podman.service; do
+    if systemctl is-active --quiet "$service"; then
+      die "$service is active; use a dedicated host without competing forwarding/firewall managers"
+    fi
+  done
+}
+validate_stage() {
+  local stage=$1 mode=$2 first_ap=$3
+  if [[ "$first_ap" == yes ]]; then
+    python3 "$RENDER" check-lan "$stage/config.json" --before-ap
+  else
+    python3 "$RENDER" check-lan "$stage/config.json"
+  fi
+  nft -c -f "$stage/firewall.nft"
+  if [[ "$mode" != i2p ]]; then
+    if grep -qE '^(ExitNodes|ExcludeExitNodes)' "$stage/torrc"; then
+      [[ -s /usr/share/tor/geoip && -s /usr/share/tor/geoip6 ]] ||
+        die "exit-country rules require the tor-geoipdb package"
+    fi
+    tor --verify-config -f "$stage/torrc" --DataDirectory "$stage/tor-validate"
+  fi
+  if [[ -n "$AP" ]]; then dnsmasq --test --conf-file="$stage/dnsmasq.conf"; fi
+}
+guard_start() {
+  systemctl enable darkportal-firewall.service
+  systemctl restart darkportal-firewall.service
+  assert_firewall
+}
+activate_mode() {
+  local mode
+  mode=$(read_config mode)
+  AP=$(read_config ap)
+  preflight "$mode"
+  guard_start
+  if [[ -n "$AP" ]]; then
+    # The private keyfile is root-owned and uses manual IPv4, never shared NAT.
+    nmcli connection load "$PROFILE"
+    systemctl enable darkportal-ap.service
+    systemctl restart darkportal-ap.service
+  fi
+  python3 "$RENDER" check-lan "$ROOT/config.json"
+  if [[ -n "$AP" ]]; then systemctl enable darkportal-dhcp.service; systemctl restart darkportal-dhcp.service; fi
+  stop_clients
+  if [[ "$mode" != i2p ]]; then
+    systemctl enable --now darkportal-tor.service
+    systemctl is-active --quiet darkportal-tor.service || die "Tor did not start; LAN remains blocked"
+  fi
+  if [[ "$mode" != tor ]]; then
+    systemctl enable --now darkportal-i2p.service
+    systemctl is-active --quiet darkportal-i2p.service || die "I2P did not start; LAN remains blocked"
+  fi
+  printf 'Dark Portal mode %s started; proxy bootstrap may take several minutes.\n' "$mode"
+}
+stage_config() {
+  local mode=$1 interface=$2 gateway=$3 stage=$4 first_ap=$5
+  mode_needed "$mode"; preflight "$mode"
+  render_config "$mode" "$interface" "$gateway" "$stage"
+  validate_stage "$stage" "$mode" "$first_ap"
+}
+persist_config() {
+  local stage=$1
+  # Fail closed before persisting a new mode. Never reset other nftables tables.
+  forward_off
+  nft -f "$stage/firewall.nft"
+  install -d -m0755 "$ROOT" "$ROOT/tunnels.d"
+  local name
+  # Store configuration JSON last; mode/status never describes a partial batch.
+  for name in firewall.nft torrc i2pd.conf tunnels.conf dnsmasq.conf config.json; do
+    install -m0644 "$stage/$name" "$ROOT/$name.new"
+    mv -f -- "$ROOT/$name.new" "$ROOT/$name"
+  done
+  cat > "$SYSCTL" <<'EOF'
+# Dark Portal requires no kernel-routed IPv4 or IPv6 traffic.
+net.ipv4.ip_forward=0
+net.ipv6.conf.all.forwarding=0
+net.ipv6.conf.default.forwarding=0
+EOF
+}
+install_payload() {
+  [[ -f "$SELF_DIR/lib/render.py" && -d "$SELF_DIR/systemd" ]] ||
+    die "run install from the repository checkout"
+  install -d -m0755 /usr/local/lib/darkportal
+  install -m0755 "$SELF_DIR/darkportal" /usr/local/sbin/darkportal
+  install -m0644 "$SELF_DIR/lib/render.py" /usr/local/lib/darkportal/render.py
+  install -m0644 "$SELF_DIR/systemd/"darkportal-*.service "$UNIT/"
+  systemctl daemon-reload
+}
+lock_run() { need flock; exec 9>/run/lock/darkportal.lock; flock -x 9; }
+prepare_ap() {
+  local interface=$1 stage=$2 password
+  [[ ! -e "$PROFILE" ]] || die "existing Dark Portal Wi-Fi profile"
+  if nmcli -g NAME connection show | grep -Fx "$AP_ID" >/dev/null; then
+    die "NetworkManager already has a connection called $AP_ID"
+  fi
+  [[ $(nmcli -g WIFI-PROPERTIES.AP device show "$interface") == yes ]] ||
+    die "$interface cannot act as a NetworkManager Wi-Fi access point"
+  [[ $(nmcli -g GENERAL.STATE device show "$interface") == 30* ]] ||
+    die "disconnect $interface first; never replace your active uplink"
+  # Never write the password in the shell history, argv or JSON config.
+  read -r -s -p "Choose a WPA2 passphrase (16–63 letters, digits, . _ -): " password
+  printf '\n' >&2
+  printf '%s' "$password" | python3 "$RENDER" ap-profile "$stage/config.json" "$stage/ap.nmconnection"
+  unset password
+}
+
+case "${1:-help}" in
+  render)
+    [[ $# -ge 5 ]] || die "render requires MODE LAN GATEWAY/CIDR OUTDIR"
+    need python3
+    mode=$2; interface=$3; gateway=$4; output=$5; shift 5
+    parse_options "$@"
+    render_config "$mode" "$interface" "$gateway" "$output"
+    ;;
+  install)
+    [[ $# -ge 5 ]] || die "install requires MODE LAN GATEWAY/CIDR --dedicated"
+    mode=$2; interface=$3; gateway=$4; shift 4
+    parse_options "$@"
+    [[ "$DEDICATED" == yes ]] || die "explicit --dedicated required"
+    root_required; lock_run
+    [[ ! -e "$ROOT" && ! -e "$SYSCTL" ]] || die "existing configuration found; use switch, start, status or explicit remove"
+    if nft list table inet darkportal_guard >/dev/null 2>&1 || nft list table ip darkportal_nat >/dev/null 2>&1; then
+      die "Dark Portal nftables table already exists; investigate prior partial installation before continuing"
+    fi
+    stage=$(mktemp -d)
+    trap 'rm -rf -- "$stage"' EXIT
+    first_ap=no; [[ -z "$AP" ]] || first_ap=yes
+    stage_config "$mode" "$interface" "$gateway" "$stage" "$first_ap"
+    if [[ "$first_ap" == yes ]]; then prepare_ap "$interface" "$stage"; fi
+    install_payload
+    persist_config "$stage"
+    guard_start
+    if [[ "$first_ap" == yes ]]; then
+      install -m0600 "$stage/ap.nmconnection" "$PROFILE"
+    fi
+    activate_mode
+    ;;
+  switch)
+    [[ $# -ge 2 ]] || die "switch requires MODE"
+    mode=$2; shift 2
+    root_required; lock_run; installed
+    AP=$(read_config ap); old_ap=$AP
+    ALLOW=$(read_config allow); BLOCK=$(read_config block)
+    parse_options "$@"
+    [[ "$AP" == "$old_ap" ]] || die "AP cannot change using switch"
+    stage=$(mktemp -d); trap 'rm -rf -- "$stage"' EXIT
+    stage_config "$mode" "$(read_config interface)" "$(read_config gateway)" "$stage" no
+    # Stop prior daemons only once the new policy has been checked.
+    stop_clients
+    persist_config "$stage"
+    activate_mode
+    ;;
+  start)
+    [[ $# == 1 ]] || die "start takes no arguments"
+    root_required; lock_run; installed; activate_mode
+    ;;
+  stop)
+    [[ $# == 1 ]] || die "stop takes no arguments"
+    root_required; lock_run; installed
+    apply_firewall
+    stop_clients
+    printf 'Proxy services stopped; LAN guard remains active (and AP/DHCP if configured).\n'
+    ;;
+  status)
+    [[ $# == 1 ]] || die "status takes no arguments"
+    root_required; installed
+    printf 'Configured mode: %s on %s (%s)\n' "$(read_config mode)" "$(read_config interface)" "$(read_config gateway)"
+    printf 'AP: %s\nAllowed Tor exits: %s\nBlocked Tor exits: %s\n' "$(read_config ap)" "$(read_config allow)" "$(read_config block)"
+    sysctl net.ipv4.ip_forward net.ipv6.conf.all.forwarding net.ipv6.conf.default.forwarding
+    systemctl status --no-pager --lines=0 darkportal-firewall.service darkportal-tor.service darkportal-i2p.service darkportal-ap.service darkportal-dhcp.service || true
+    nft list table inet darkportal_guard
+    nft list table ip darkportal_nat
+    assert_firewall
+    ;;
+  check)
+    [[ $# == 1 ]] || die "check takes no arguments"
+    root_required; installed
+    mode=$(read_config mode)
+    AP=$(read_config ap)
+    preflight "$mode"
+    python3 "$RENDER" check-lan "$ROOT/config.json"
+    assert_firewall
+    nft -c -f "$ROOT/firewall.nft"
+    systemctl is-active --quiet darkportal-firewall.service
+    if [[ -n "$AP" ]]; then
+      systemctl is-active --quiet darkportal-ap.service
+      systemctl is-active --quiet darkportal-dhcp.service
+    fi
+    if [[ "$mode" != i2p ]]; then systemctl is-active --quiet darkportal-tor.service; fi
+    if [[ "$mode" != tor ]]; then systemctl is-active --quiet darkportal-i2p.service; fi
+    printf 'Local configuration/service smoke check passed; run the client packet and failure tests in README.md.\n'
+    ;;
+  firewall-apply) root_required; apply_firewall ;;
+  firewall-assert) root_required; assert_firewall ;;
+  remove)
+    [[ $# == 2 && $2 == --release ]] || die "explicit remove --release is required"
+    root_required; lock_run; installed
+    # Explicitly releasing protection does not restore arbitrary prior settings
+    # or delete identity/state files. First disconnect our access point.
+    stop_clients
+    if [[ -n $(read_config ap) ]]; then
+      systemctl disable --now darkportal-dhcp.service darkportal-ap.service
+      if nmcli -g NAME connection show --active | grep -Fx "$AP_ID" >/dev/null; then
+        nmcli connection down "$AP_ID"
+      fi
+      if nmcli -g NAME connection show | grep -Fx "$AP_ID" >/dev/null; then
+        nmcli connection delete "$AP_ID"
+      elif [[ -e "$PROFILE" ]]; then
+        die "unloaded AP keyfile remains; remove it deliberately before releasing protection"
+      fi
+    fi
+    forward_off
+    systemctl disable --now darkportal-firewall.service
+    if nft list table ip darkportal_nat >/dev/null 2>&1; then nft delete table ip darkportal_nat; fi
+    if nft list table inet darkportal_guard >/dev/null 2>&1; then nft delete table inet darkportal_guard; fi
+    rm -- "$SYSCTL" "$ROOT/config.json" "$ROOT/firewall.nft" "$ROOT/torrc" "$ROOT/i2pd.conf" "$ROOT/tunnels.conf" "$ROOT/dnsmasq.conf"
+    rmdir "$ROOT/tunnels.d" "$ROOT"
+    rm -- "$UNIT/darkportal-firewall.service" "$UNIT/darkportal-tor.service" "$UNIT/darkportal-i2p.service" "$UNIT/darkportal-dhcp.service" "$UNIT/darkportal-ap.service"
+    systemctl daemon-reload
+    printf 'Protection removed; kernel forwarding stays disabled until you deliberately reconfigure it. Proxy data is retained.\n'
+    ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

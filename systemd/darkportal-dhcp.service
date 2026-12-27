@@ -1,0 +1,17 @@
+[Unit]
+Description=Dark Portal DHCP-only Wi-Fi service
+Requires=darkportal-firewall.service
+Wants=network-online.target
+After=network-online.target darkportal-firewall.service darkportal-ap.service
+
+[Service]
+Type=simple
+StateDirectory=darkportal-dhcp
+StateDirectoryMode=0755
+ExecStartPre=/usr/local/sbin/darkportal firewall-assert
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/darkportal/dnsmasq.conf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
